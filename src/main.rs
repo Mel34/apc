@@ -344,10 +344,29 @@ struct PackageProgressState {
     total_download_bytes: i64,
     system_upgrade_fullscreen: bool,
     system_upgrade_packages: Vec<SystemUpgradePackageProgress>,
-    system_upgrade_active_package: Option<String>,
+    system_upgrade_installing_package: Option<String>,
     system_upgrade_install_percent: u16,
     system_upgrade_overall_percent: u16,
     system_upgrade_status: String,
+}
+
+impl PackageProgressState {
+    fn refresh_system_upgrade_download_progress(&mut self) {
+        // During parallel downloads, callbacks arrive in arbitrary order.
+        // Keep the list fixed and describe the download phase as a whole.
+        if system_upgrade_downloads_complete(&self.system_upgrade_packages) {
+            self.system_upgrade_overall_percent = 50 + self.system_upgrade_install_percent / 2;
+            self.system_upgrade_status = "Installing packages...".to_string();
+        } else {
+            self.system_upgrade_overall_percent =
+                system_upgrade_download_percent(&self.system_upgrade_packages) / 2;
+            self.system_upgrade_status = if self.system_upgrade_packages.iter().any(|p| p.download_failed) {
+                "A package download failed"
+            } else {
+                "Downloading packages..."
+            }.to_string();
+        }
+    }
 }
 
 static PACKAGE_PROGRESS: std::sync::Mutex<PackageProgressState> =
@@ -362,7 +381,7 @@ static PACKAGE_PROGRESS: std::sync::Mutex<PackageProgressState> =
         total_download_bytes: 0,
         system_upgrade_fullscreen: false,
         system_upgrade_packages: Vec::new(),
-        system_upgrade_active_package: None,
+        system_upgrade_installing_package: None,
         system_upgrade_install_percent: 0,
         system_upgrade_overall_percent: 0,
         system_upgrade_status: String::new(),
@@ -1292,7 +1311,6 @@ impl App {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
 
                 if state.system_upgrade_fullscreen {
-                    state.system_upgrade_active_package = Some(pkgname.to_string());
                     if let Some(item) = state
                         .system_upgrade_packages
                         .iter_mut()
@@ -1302,15 +1320,13 @@ impl App {
                     }
                     state.system_upgrade_install_percent = overall.min(99);
                     if system_upgrade_downloads_complete(&state.system_upgrade_packages) {
+                        state.system_upgrade_installing_package = Some(pkgname.to_string());
                         state.system_upgrade_overall_percent =
                             50 + state.system_upgrade_install_percent / 2;
                         state.system_upgrade_status =
                             format!("Installing packages — {pkgname}");
                     } else {
-                        state.system_upgrade_overall_percent =
-                            system_upgrade_download_percent(&state.system_upgrade_packages) / 2;
-                        state.system_upgrade_status =
-                            format!("Waiting for downloads — {pkgname}");
+                        state.refresh_system_upgrade_download_progress();
                     }
                 } else {
                     if state.active_package.as_deref() != Some(pkgname) {
@@ -1420,9 +1436,6 @@ impl App {
                     .iter()
                     .position(|package| package.filename.as_deref() == Some(filename))
                 {
-                    state.system_upgrade_active_package =
-                        Some(state.system_upgrade_packages[index].name.clone());
-
                     let package = &mut state.system_upgrade_packages[index];
                     match event.event() {
                         DownloadEvent::Init(_) => {
@@ -1456,20 +1469,7 @@ impl App {
                     }
                 }
 
-                if system_upgrade_downloads_complete(&state.system_upgrade_packages) {
-                    state.system_upgrade_overall_percent =
-                        50 + state.system_upgrade_install_percent / 2;
-                    state.system_upgrade_status = "Installing packages...".to_string();
-                } else {
-                    state.system_upgrade_overall_percent =
-                        system_upgrade_download_percent(&state.system_upgrade_packages) / 2;
-                    if state.system_upgrade_packages.iter().any(|p| p.download_failed) {
-                        state.system_upgrade_status = "A package download failed".to_string();
-                    } else {
-                        state.system_upgrade_status =
-                            format!("Downloading {filename}...");
-                    }
-                }
+                state.refresh_system_upgrade_download_progress();
             }
 
             drop(state);
@@ -1499,7 +1499,7 @@ impl App {
                         package.installed = true;
                         package.install_percent = 100;
                     }
-                    state.system_upgrade_active_package = Some(package_name.to_string());
+                    state.system_upgrade_installing_package = Some(package_name.to_string());
                     state.system_upgrade_status = format!("Installed {package_name}");
                     drop(state);
                     redraw_transaction_progress();
@@ -3478,12 +3478,16 @@ fn draw_system_upgrade_progress(f: &mut Frame, state: &PackageProgressState) {
     f.render_widget(overall_text, sections[0]);
 
     let visible_rows = sections[1].height as usize;
-    let active_index = state.system_upgrade_active_package.as_ref().and_then(|active| {
-        state
-            .system_upgrade_packages
-            .iter()
-            .position(|package| &package.name == active)
-    });
+    let active_index = if system_upgrade_downloads_complete(&state.system_upgrade_packages) {
+        state.system_upgrade_installing_package.as_ref().and_then(|active| {
+            state
+                .system_upgrade_packages
+                .iter()
+                .position(|package| &package.name == active)
+        })
+    } else {
+        None
+    };
     let start = system_upgrade_scroll_start(
         active_index,
         state.system_upgrade_packages.len(),
@@ -3537,17 +3541,17 @@ fn draw_system_upgrade_progress(f: &mut Frame, state: &PackageProgressState) {
         f.render_widget(Paragraph::new(bar).style(bar_style), columns[1]);
     }
 
+    let total = state.system_upgrade_packages.len();
+    let downloaded = state.system_upgrade_packages.iter()
+        .filter(|p| p.download_complete && !p.download_failed).count();
+    let installed = state.system_upgrade_packages.iter().filter(|p| p.installed).count();
     let status = Paragraph::new(vec![
         Line::from(Span::styled(
             &state.system_upgrade_status,
             Style::default().fg(NC_YELLOW),
         )),
         Line::from(Span::styled(
-            format!(
-                "Packages: {}    Active: {}",
-                state.system_upgrade_packages.len(),
-                state.system_upgrade_active_package.as_deref().unwrap_or("—")
-            ),
+            format!("Ready: {downloaded}/{total}    Installed: {installed}/{total}"),
             Style::default().fg(NC_WHITE),
         )),
     ]);
@@ -4366,6 +4370,45 @@ mod tests {
         second.download_complete = true;
         assert!(system_upgrade_downloads_complete(&[first, second]));
         assert!(system_upgrade_downloads_complete(&[]));
+    }
+
+    #[test]
+    fn parallel_download_progress_keeps_a_single_status_and_fixed_rows() {
+        let mut state = PackageProgressState::default();
+        state.system_upgrade_packages = (0..12)
+            .map(|i| upgrade_package(&format!("package-{i:02}"), 100))
+            .collect();
+        // Installation highlighting must not affect the download viewport.
+        state.system_upgrade_installing_package = Some("package-11".into());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+
+        for (index, bytes) in [(0, 25), (11, 35), (0, 75), (11, 85)] {
+            state.system_upgrade_packages[index].downloaded_bytes = bytes;
+            state.refresh_system_upgrade_download_progress();
+            assert_eq!(state.system_upgrade_status, "Downloading packages...");
+            terminal.draw(|frame| draw_system_upgrade_progress(frame, &state)).unwrap();
+            let rendered = terminal.backend().buffer().content().iter()
+                .map(|cell| cell.symbol()).collect::<String>();
+            assert!(rendered.contains("package-00"));
+            assert!(!rendered.contains("package-11"));
+            assert!(rendered.contains("Ready: 0/12    Installed: 0/12"));
+            assert!(!rendered.contains("Active:"));
+        }
+
+        state.system_upgrade_packages[11].download_failed = true;
+        state.refresh_system_upgrade_download_progress();
+        assert_eq!(state.system_upgrade_status, "A package download failed");
+        for package in &mut state.system_upgrade_packages {
+            package.download_failed = false;
+            package.download_complete = true;
+        }
+        state.refresh_system_upgrade_download_progress();
+        assert_eq!(state.system_upgrade_status, "Installing packages...");
+        terminal.draw(|frame| draw_system_upgrade_progress(frame, &state)).unwrap();
+        let rendered = terminal.backend().buffer().content().iter()
+            .map(|cell| cell.symbol()).collect::<String>();
+        assert!(rendered.contains("package-11"));
+        assert!(rendered.contains("Ready: 12/12    Installed: 0/12"));
     }
 
     #[test]
