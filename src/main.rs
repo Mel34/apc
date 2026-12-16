@@ -65,6 +65,7 @@ struct UpdateItem {
 }
 
 struct SysUpdateInfo {
+    plan: TransactionPlan,
     updates: Vec<UpdateItem>,
     new_deps: Vec<UpdateItem>,
     total_download_size: i64,
@@ -203,7 +204,7 @@ impl PaneState {
 }
 
 enum DialogAction {
-    Delete,
+    Delete(RemovalApproval),
     Install(Vec<String>),
     Reinstall(Vec<String>),
     Downgrade {
@@ -455,6 +456,7 @@ impl RemovalMode {
 }
 
 struct CascadeDialog {
+    approval: RemovalApproval,
     rows: Vec<String>,
     total_size: i64,
     scroll: usize,
@@ -462,15 +464,15 @@ struct CascadeDialog {
 }
 
 impl CascadeDialog {
-    fn new(targets: Vec<String>, dependents: Vec<String>, held: &[String], total_size: i64) -> Self {
-        let rows = targets.into_iter().map(|name| ("Selected ", name))
+    fn new(approval: RemovalApproval, dependents: Vec<String>, total_size: i64) -> Self {
+        let rows = approval.targets.iter().cloned().map(|name| ("Selected ", name))
             .chain(dependents.into_iter().map(|name| ("Dependent", name)))
             .map(|(kind, name)| {
-                let warning = if held.contains(&name) { " [HoldPkg]" } else { "" };
+                let warning = if approval.hold_packages.contains(&name) { " [HoldPkg]" } else { "" };
                 format!("{kind}  {name}{warning}")
             })
             .collect();
-        Self { rows, total_size, scroll: 0, remove_selected: false }
+        Self { approval, rows, total_size, scroll: 0, remove_selected: false }
     }
 
     // The dialog leaves space for a status line, scrolling hints and buttons.
@@ -1056,6 +1058,70 @@ impl Drop for CommitGuard {
     }
 }
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PackageStamp {
+    name: String,
+    version: String,
+    repository: Option<String>,
+    checksum: Option<String>,
+    installed_version: Option<String>,
+    installed_at: Option<i64>,
+    size: i64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TransactionPlan {
+    root: String,
+    db_path: String,
+    additions: Vec<PackageStamp>,
+    removals: Vec<PackageStamp>,
+}
+
+impl TransactionPlan {
+    fn from_prepared(alpm: &Alpm) -> Self {
+        let stamp = |pkg: &alpm::Package| {
+            let installed = alpm.localdb().pkg(pkg.name()).ok();
+            PackageStamp {
+                name: pkg.name().into(),
+                version: pkg.version().as_str().into(),
+                repository: pkg.db().map(|db| db.name().into()),
+                checksum: pkg.sha256sum().map(str::to_owned),
+                installed_version: installed.map(|pkg| pkg.version().as_str().into()),
+                installed_at: installed.and_then(|pkg| pkg.install_date()),
+                size: pkg.isize(),
+            }
+        };
+        let mut additions: Vec<_> = alpm.trans_add().iter().map(stamp).collect();
+        let mut removals: Vec<_> = alpm.trans_remove().iter().map(stamp).collect();
+        additions.sort_unstable();
+        removals.sort_unstable();
+        Self { root: alpm.root().into(), db_path: alpm.dbpath().into(), additions, removals }
+    }
+}
+
+struct RemovalApproval {
+    targets: Vec<String>,
+    mode: RemovalMode,
+    plan: TransactionPlan,
+    hold_packages: Vec<String>,
+}
+
+struct RemovalPreview {
+    plan: TransactionPlan,
+    additional: Vec<String>,
+    hold_packages: Vec<String>,
+    total_size: i64,
+}
+
+struct PackageState {
+    alpm: Alpm,
+    locked_pkgs: HashSet<String>,
+    pacman_conf_ignored_pkgs: HashSet<String>,
+    cache_dirs: Vec<String>,
+    partial_upgrade_marker: std::path::PathBuf,
+    hold_pkgs: Vec<String>,
+}
+
 struct App {
     alpm: Alpm,
     active_pane: ActivePane,
@@ -1101,15 +1167,13 @@ impl App {
         Ok(())
     }
 
-    fn new() -> Result<Self> {
+    fn load_package_state() -> Result<PackageState> {
         let pacconf = pacmanconf::Config::new()?;
         let mut alpm = Alpm::new(pacconf.root_dir.as_str(), pacconf.db_path.as_str())?;
         let partial_upgrade_marker = Path::new(alpm.lockfile())
             .parent()
             .unwrap_or_else(|| Path::new("/var/lib/pacman"))
             .join("apc-partial-upgrade-pending");
-        let syncdbs_synced_without_upgrade = partial_upgrade_marker.exists();
-
         let global_sig_level = parse_siglevel(
             &pacconf.sig_level,
             SigLevel::PACKAGE | SigLevel::DATABASE,
@@ -1454,6 +1518,27 @@ impl App {
             }
         });
 
+        Ok(PackageState { alpm, locked_pkgs, pacman_conf_ignored_pkgs, cache_dirs, partial_upgrade_marker, hold_pkgs })
+    }
+
+    // A fresh handle has no cached package records from before another package
+    // manager's transaction. Do not read package lists until the lock is held.
+    fn reload_package_state(&mut self) -> Result<()> {
+        let state = Self::load_package_state()?;
+        self.alpm = state.alpm;
+        self.locked_pkgs = state.locked_pkgs;
+        self.pacman_conf_ignored_pkgs = state.pacman_conf_ignored_pkgs;
+        self.cache_dirs = state.cache_dirs;
+        self.partial_upgrade_marker = state.partial_upgrade_marker;
+        self.syncdbs_synced_without_upgrade = self.partial_upgrade_marker.exists();
+        self.hold_pkgs = state.hold_pkgs;
+        Ok(())
+    }
+
+    fn new() -> Result<Self> {
+        let PackageState { alpm, locked_pkgs, pacman_conf_ignored_pkgs, cache_dirs, partial_upgrade_marker, hold_pkgs } =
+            Self::load_package_state()?;
+        let syncdbs_synced_without_upgrade = partial_upgrade_marker.exists();
         let mut app = Self {
             alpm,
             active_pane: ActivePane::Left,
@@ -1595,7 +1680,7 @@ impl App {
         Ok(())
     }
 
-    fn prepare_removal(alpm: &mut Alpm, targets: &[String], mode: RemovalMode, hold_pkgs: &[String]) -> Result<(Vec<String>, Vec<String>, i64)> {
+    fn prepare_removal(alpm: &mut Alpm, targets: &[String], mode: RemovalMode, hold_pkgs: &[String]) -> Result<RemovalPreview> {
         check_database_lock(alpm)?;
         clear_question_refusals();
         alpm.trans_init(mode.flags())?;
@@ -1667,33 +1752,54 @@ impl App {
             .collect();
         additional.sort();
         let total_size = removals.iter().map(|(_, size)| *size).sum();
-        let hold_packages: Vec<String> = removals.iter()
+        let mut hold_packages: Vec<String> = removals.iter()
             .map(|(name, _)| name.clone())
             .filter(|name| is_hold_package(name, hold_pkgs))
             .collect();
-        Ok((additional, hold_packages, total_size))
+        hold_packages.sort();
+        Ok(RemovalPreview {
+            plan: TransactionPlan::from_prepared(alpm), additional, hold_packages, total_size,
+        })
+    }
+
+    fn preview_removal(alpm: &mut Alpm, targets: &[String], mode: RemovalMode, hold_pkgs: &[String]) -> Result<RemovalPreview> {
+        let preview = Self::prepare_removal(alpm, targets, mode, hold_pkgs)?;
+        alpm.trans_release()?;
+        Ok(preview)
+    }
+
+    fn prepare_confirmed_removal(alpm: &mut Alpm, approved: &RemovalApproval, hold_pkgs: &[String]) -> Result<()> {
+        let current = Self::prepare_removal(alpm, &approved.targets, approved.mode, hold_pkgs)?;
+        if current.plan != approved.plan || current.hold_packages != approved.hold_packages {
+            alpm.trans_release()?;
+            anyhow::bail!("The removal plan changed. Nothing was removed; reopen the preview and review it again.");
+        }
+        Ok(())
     }
 
     fn open_removal_confirmation(&mut self, mut targets: Vec<String>, mode: RemovalMode) {
         if targets.is_empty() { return; }
         if mode == RemovalMode::Cascade { targets.sort(); }
-        match Self::prepare_removal(&mut self.alpm, &targets, mode, &self.hold_pkgs) {
-            Ok((additional_removals, hold_packages, total_size)) if mode == RemovalMode::Cascade => {
-                self.modal = Some(Modal::Cascade(CascadeDialog::new(
-                    targets, additional_removals, &hold_packages, total_size,
-                )));
-            }
-            Ok((additional_removals, hold_packages, total_size)) => {
-                self.modal = Some(Modal::Confirm(ConfirmationDialog {
-                    title: "Remove packages (-Rns)".to_string(),
-                    packages: targets,
-                    additional_removals,
-                    hold_packages,
-                    total_size,
-                    selected_button: 1,
-                    button_labels: vec!["Proceed".to_string(), "Cancel".to_string()],
-                    action: DialogAction::Delete,
-                }));
+        let preview = self.reload_package_state().and_then(|()| {
+            Self::preview_removal(&mut self.alpm, &targets, mode, &self.hold_pkgs)
+        });
+        match preview {
+            Ok(RemovalPreview { plan, additional, hold_packages, total_size }) => {
+                let approval = RemovalApproval { targets, mode, plan, hold_packages };
+                if mode == RemovalMode::Cascade {
+                    self.modal = Some(Modal::Cascade(CascadeDialog::new(approval, additional, total_size)));
+                } else {
+                    self.modal = Some(Modal::Confirm(ConfirmationDialog {
+                        title: "Remove packages (-Rns)".to_string(),
+                        packages: approval.targets.clone(),
+                        additional_removals: additional,
+                        hold_packages: approval.hold_packages.clone(),
+                        total_size,
+                        selected_button: 1,
+                        button_labels: vec!["Proceed".to_string(), "Cancel".to_string()],
+                        action: DialogAction::Delete(approval),
+                    }));
+                }
             }
             Err(err) => self.modal = Some(Modal::Message(format!("Removal blocked: {err}"))),
         }
@@ -2169,8 +2275,11 @@ impl App {
 
     fn alpm_remove(
         &mut self,
+        approved: &RemovalApproval,
         terminal: &mut Terminal<CrosstermBackend<std::fs::File>>,
     ) -> Result<()> {
+        self.reload_package_state()?;
+        Self::prepare_confirmed_removal(&mut self.alpm, approved, &self.hold_pkgs)?;
         if let Err(err) = self.update_progress(
             terminal,
             "Removing Packages",
@@ -2253,31 +2362,15 @@ impl App {
 
         self.update_progress(terminal, "System Upgrade", "Local Packages", "Calculating package updates and new dependencies...", 50)?;
 
-        clear_question_refusals();
-        if let Err(e) = self.alpm.trans_init(TransFlag::empty()) {
-            self.progress = None;
-            anyhow::bail!("Failed to initialize transaction: {e:?}");
-        }
-
-        if let Err(e) = self.alpm.sync_sysupgrade(false) {
-            let _ = self.alpm.trans_release();
-            self.progress = None;
-            anyhow::bail!("Sysupgrade calculation failed: {e:?}");
-        }
-
-        let prep_res = self.alpm.trans_prepare().map_err(|err| {
-            with_question_refusals(format!("Dependency resolution / prepare failed: {err:?}"))
-        });
-        if let Err(err_msg) = prep_res {
-            let _ = self.alpm.trans_release();
-            self.progress = None;
-            anyhow::bail!("{err_msg}");
-        }
-        if let Some(details) = take_question_refusal_details() {
-            let _ = self.alpm.trans_release();
-            self.progress = None;
-            anyhow::bail!("System upgrade stopped: {details}");
-        }
+        let plan = match self.reload_package_state().and_then(|()| {
+            Self::prepare_system_upgrade(&mut self.alpm, &self.locked_pkgs, &self.pacman_conf_ignored_pkgs)
+        }) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.progress = None;
+                return Err(err);
+            }
+        };
 
         let mut updates = Vec::new();
         let mut new_deps = Vec::new();
@@ -2308,14 +2401,18 @@ impl App {
 
         self.progress = None;
 
-        if updates.is_empty() && new_deps.is_empty() {
-            self.alpm.trans_release()?;
-            self.clear_partial_upgrade_pending()?;
+        if plan.additions.is_empty() && plan.removals.is_empty() {
+            let marker_result = self.clear_partial_upgrade_pending();
+            let release_result = self.alpm.trans_release();
+            marker_result?;
+            release_result?;
             self.modal = Some(Modal::Message("Your system is already up to date! No updates available.".to_string()));
             return Ok(());
         }
 
+        self.alpm.trans_release()?;
         self.updates_view = Some(SysUpdateInfo {
+            plan,
             updates,
             new_deps,
             total_download_size,
@@ -2326,11 +2423,53 @@ impl App {
         Ok(())
     }
 
+    fn prepare_system_upgrade(alpm: &mut Alpm, locked: &HashSet<String>, external_ignores: &HashSet<String>) -> Result<TransactionPlan> {
+        check_database_lock(alpm)?;
+        clear_question_refusals();
+        alpm.trans_init(TransFlag::empty())?;
+        let prepared = (|| -> Result<TransactionPlan> {
+            alpm.sync_sysupgrade(false)
+                .map_err(|err| anyhow::anyhow!(with_question_refusals(format!("Sysupgrade calculation failed: {err:?}"))))?;
+            alpm.trans_prepare()
+                .map_err(|err| anyhow::anyhow!(with_question_refusals(format!("Dependency resolution / prepare failed: {err:?}"))))?;
+            if let Some(details) = take_question_refusal_details() {
+                anyhow::bail!("System upgrade stopped: {details}");
+            }
+            let plan = TransactionPlan::from_prepared(alpm);
+            if !plan.removals.is_empty() || plan.additions.iter().any(|pkg| package_matches_patterns(&pkg.name, locked) || package_matches_patterns(&pkg.name, external_ignores)) {
+                anyhow::bail!("The upgrade includes removals or locked packages that APC cannot show for approval. Nothing was changed.");
+            }
+            Ok(plan)
+        })();
+        if prepared.is_err() {
+            alpm.trans_release()?;
+        }
+        prepared
+    }
+
+    fn prepare_confirmed_upgrade(
+        alpm: &mut Alpm,
+        approved: &TransactionPlan,
+        locked: &HashSet<String>,
+        external_ignores: &HashSet<String>,
+    ) -> Result<()> {
+        let current = Self::prepare_system_upgrade(alpm, locked, external_ignores)?;
+        if current != *approved {
+            alpm.trans_release()?;
+            anyhow::bail!("The upgrade plan changed. Nothing was installed; reopen the preview and review it again.");
+        }
+        Ok(())
+    }
+
     fn alpm_commit_sysupgrade(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<std::fs::File>>,
     ) -> Result<()> {
-
+        let approved = self.updates_view.take().ok_or_else(|| anyhow::anyhow!("No reviewed upgrade plan"))?;
+        self.reload_package_state()?;
+        Self::prepare_confirmed_upgrade(
+            &mut self.alpm, &approved.plan, &self.locked_pkgs, &self.pacman_conf_ignored_pkgs,
+        )?;
         self.system_upgrade_in_progress = true;
         {
             let packages = self
@@ -2424,8 +2563,10 @@ impl App {
         }
 
         self.progress = None;
-        self.alpm.trans_release()?;
-        self.clear_partial_upgrade_pending()?;
+        let marker_result = self.clear_partial_upgrade_pending();
+        let release_result = self.alpm.trans_release();
+        marker_result?;
+        release_result?;
         self.refresh_installed()?;
         self.refresh_available()?;
         self.updates_view = None;
@@ -3046,7 +3187,7 @@ fn draw_confirmation_dialog(f: &mut Frame, diag: &ConfirmationDialog) {
     let size_mib = diag.total_size as f64 / (1024.0 * 1024.0);
 
     let (prompt_text, action_color, size_label) = match diag.action {
-        DialogAction::Delete => (
+        DialogAction::Delete(_) => (
             "You are about to delete:",
             Color::Red,
             format!("Total space to free: {:.2} MiB", size_mib),
@@ -3546,12 +3687,10 @@ fn main() -> Result<()> {
                                 app.modal = Some(Modal::Message(format!("Error: {e}")));
                             }
                         } else {
-                            let _ = app.alpm.trans_release();
                             app.updates_view = None;
                         }
                     }
                     KeyCode::Esc => {
-                        let _ = app.alpm.trans_release();
                         app.updates_view = None;
                     }
                     _ => {}
@@ -3566,12 +3705,10 @@ fn main() -> Result<()> {
                         let size = terminal.size()?;
                         let (cols, rows) = CascadeDialog::viewport(size.width, size.height);
                         match key.code {
-                            KeyCode::Esc => { let _ = app.alpm.trans_release(); }
-                            KeyCode::Enter if !diag.remove_selected => {
-                                let _ = app.alpm.trans_release();
-                            }
+                            KeyCode::Esc => {}
+                            KeyCode::Enter if !diag.remove_selected => {}
                             KeyCode::Enter if cols >= 28 && rows > 0 => {
-                                if let Err(e) = app.alpm_remove(&mut terminal) {
+                                if let Err(e) = app.alpm_remove(&diag.approval, &mut terminal) {
                                     app.modal = Some(Modal::Message(format!("Error: {e}")));
                                 }
                             }
@@ -3597,16 +3734,13 @@ fn main() -> Result<()> {
                             app.modal = Some(modal);
                         }
                         KeyCode::Enter => {
-                            let action = std::mem::replace(&mut diag.action, DialogAction::Delete);
+                            let action = std::mem::replace(&mut diag.action, DialogAction::Install(Vec::new()));
                             match action {
-                                DialogAction::Delete => {
+                                DialogAction::Delete(approval) => {
                                     if diag.selected_button == 0 {
-                                        if let Err(e) = app.alpm_remove(&mut terminal) {
+                                        if let Err(e) = app.alpm_remove(&approval, &mut terminal) {
                                             app.modal = Some(Modal::Message(format!("Error: {e}")));
                                         }
-                                    } else {
-                                        let _ = app.alpm.trans_release();
-                                        app.progress = None;
                                     }
                                 }
                                 DialogAction::Install(targets) => {
@@ -3638,12 +3772,7 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
-                        KeyCode::Esc => {
-                            if matches!(&diag.action, DialogAction::Delete) {
-                                let _ = app.alpm.trans_release();
-                                app.progress = None;
-                            }
-                        }
+                        KeyCode::Esc => {}
                         _ => {
                             app.modal = Some(modal);
                         }
@@ -3724,7 +3853,6 @@ fn main() -> Result<()> {
                     if app.info_mode {
                         app.info_mode = false;
                     } else if app.updates_view.is_some() {
-                        let _ = app.alpm.trans_release();
                         app.updates_view = None;
                     } else if app.downgrade_view.is_some() {
                         app.downgrade_view = None;
@@ -3928,52 +4056,159 @@ mod tests {
         PkgSummary { name: name.to_string(), version: "1-1".to_string(), desc: String::new(), size: 1 }
     }
 
-    #[test]
-    fn cascade_preview_uses_libalpm_plan_including_transitive_dependents() -> Result<()> {
-        let root = std::env::temp_dir().join(format!("apc-cascade-test-{}", std::process::id()));
-        fs::create_dir(&root)?;
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
-        }
-        let _cleanup = Cleanup(root.clone());
+    struct TestDatabase {
+        root: std::path::PathBuf,
+        db: std::path::PathBuf,
+    }
 
-        let db = root.join("db");
-        let local = db.join("local");
-        fs::create_dir_all(&local)?;
-        fs::write(local.join("ALPM_DB_VERSION"), "9\n")?;
-        for (name, depends) in [
-            ("library", ""), ("app", "library"), ("plugin", "app"), ("unrelated", ""),
-        ] {
-            let entry = local.join(format!("{name}-1-1"));
+    impl TestDatabase {
+        fn new(test: &str) -> Result<Self> {
+            let root = std::env::temp_dir().join(format!("apc-{test}-{}", std::process::id()));
+            fs::create_dir(&root)?;
+            let db = root.join("db");
+            let fixture = Self { root, db };
+            fs::create_dir_all(fixture.db.join("local"))?;
+            fs::write(fixture.db.join("local/ALPM_DB_VERSION"), "9\n")?;
+            Ok(fixture)
+        }
+
+        fn install_fixture(&self, name: &str, version: &str, depends: &str) -> Result<()> {
+            let entry = self.db.join("local").join(format!("{name}-{version}"));
             fs::create_dir(&entry)?;
             let deps = if depends.is_empty() { String::new() } else { format!("%DEPENDS%\n{depends}\n\n") };
             fs::write(entry.join("desc"), format!(
-                "%NAME%\n{name}\n\n%VERSION%\n1-1\n\n%SIZE%\n1024\n\n%REASON%\n0\n\n{deps}"
+                "%NAME%\n{name}\n\n%VERSION%\n{version}\n\n%SIZE%\n1024\n\n%REASON%\n0\n\n{deps}"
             ))?;
             fs::write(entry.join("files"), "%FILES%\n\n")?;
+            Ok(())
         }
 
-        let mut alpm = Alpm::new(root.to_str().unwrap(), db.to_str().unwrap())?;
+        fn open(&self) -> Result<Alpm> {
+            Ok(Alpm::new(self.root.to_str().unwrap(), self.db.to_str().unwrap())?)
+        }
+
+        fn lock_exists(&self) -> bool {
+            self.db.join("db.lck").exists()
+        }
+
+        fn set_sync_version(&self, version: &str) -> Result<()> {
+            // Minimal uncompressed ustar with a single sync database entry.
+            let path = format!("app-{version}/desc");
+            let desc = format!("%NAME%\napp\n\n%VERSION%\n{version}\n\n%FILENAME%\napp-{version}-any.pkg.tar.zst\n\n%CSIZE%\n1024\n\n%ISIZE%\n2048\n\n");
+            let mut header = [0u8; 512];
+            header[..path.len()].copy_from_slice(path.as_bytes());
+            header[100..108].copy_from_slice(b"0000644\0");
+            header[124..136].copy_from_slice(format!("{:011o}\0", desc.len()).as_bytes());
+            header[148..156].fill(b' ');
+            header[156] = b'0';
+            header[257..265].copy_from_slice(b"ustar\x0000");
+            let sum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+            header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            let mut archive = header.to_vec();
+            archive.extend(desc.bytes());
+            archive.resize(archive.len().div_ceil(512) * 512 + 1024, 0);
+            fs::create_dir_all(self.db.join("sync"))?;
+            fs::write(self.db.join("sync/test.db"), archive)?;
+            Ok(())
+        }
+    }
+
+    impl Drop for TestDatabase {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
+    }
+
+    #[test]
+    fn removal_preview_unlocks_and_rejects_a_changed_cascade_plan() -> Result<()> {
+        let db = TestDatabase::new("cascade")?;
+        for (name, depends) in [
+            ("library", ""), ("app", "library"), ("plugin", "app"), ("unrelated", ""),
+        ] {
+            db.install_fixture(name, "1-1", depends)?;
+        }
+
+        let mut alpm = db.open()?;
         let targets = vec!["library".to_string()];
         let hold = vec!["plugin".to_string()];
-        assert!(App::prepare_removal(&mut alpm, &targets, RemovalMode::Safe, &hold).is_err());
-        let (additional, held, bytes) = App::prepare_removal(&mut alpm, &targets, RemovalMode::Cascade, &hold)?;
-        assert_eq!(additional, ["app", "plugin"]);
-        assert_eq!(held, ["plugin"]);
-        assert_eq!(bytes, 3072);
-        // Cancel: release the prepared plan without committing any removal.
-        alpm.trans_release()?;
-        for name in ["library", "app", "plugin", "unrelated"] {
-            assert!(alpm.localdb().pkg(name).is_ok(), "{name} missing after cancel");
+        assert!(App::preview_removal(&mut alpm, &targets, RemovalMode::Safe, &hold).is_err());
+        assert!(!db.lock_exists());
+        let preview = App::preview_removal(&mut alpm, &targets, RemovalMode::Cascade, &hold)?;
+        assert_eq!(preview.additional, ["app", "plugin"]);
+        assert_eq!(preview.hold_packages, ["plugin"]);
+        assert_eq!(preview.total_size, 3072);
+        assert!(!db.lock_exists());
+        let approval = RemovalApproval {
+            targets, mode: RemovalMode::Cascade, plan: preview.plan, hold_packages: preview.hold_packages,
+        };
+
+        let mut second_manager = db.open()?;
+        second_manager.trans_init(TransFlag::empty())?;
+        assert!(App::prepare_confirmed_removal(&mut alpm, &approval, &hold).is_err());
+        assert!(db.lock_exists(), "an unrelated lock must not be removed");
+        second_manager.trans_release()?;
+
+        // Simulate a concurrent manager installing a new dependent during review.
+        db.install_fixture("new-dependent", "1-1", "library")?;
+        let mut fresh = db.open()?;
+        let err = App::prepare_confirmed_removal(&mut fresh, &approval, &hold).unwrap_err();
+        assert!(err.to_string().contains("plan changed"));
+        assert!(!db.lock_exists());
+        for name in ["library", "app", "plugin", "unrelated", "new-dependent"] {
+            assert!(fresh.localdb().pkg(name).is_ok(), "{name} missing after rejection");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_unchanged_removal_reacquires_the_lock() -> Result<()> {
+        let db = TestDatabase::new("removal")?;
+        db.install_fixture("app", "1-1", "")?;
+        let mut alpm = db.open()?;
+        let targets = vec!["app".into()];
+        let preview = App::preview_removal(&mut alpm, &targets, RemovalMode::Safe, &[])?;
+        assert!(!db.lock_exists());
+        let approval = RemovalApproval {
+            targets, mode: RemovalMode::Safe, plan: preview.plan, hold_packages: Vec::new(),
+        };
+        let mut fresh = db.open()?;
+        App::prepare_confirmed_removal(&mut fresh, &approval, &[])?;
+        assert!(db.lock_exists());
+        fresh.trans_release()?;
+        assert!(!db.lock_exists());
+        assert!(fresh.localdb().pkg("app").is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_confirmation_rejects_new_repo_version_and_releases_lock() -> Result<()> {
+        let db = TestDatabase::new("upgrade")?;
+        db.install_fixture("app", "1-1", "")?;
+        db.set_sync_version("2-1")?;
+        let mut preview = db.open()?;
+        preview.register_syncdb("test", SigLevel::NONE)?;
+        let empty = HashSet::new();
+        let plan = App::prepare_system_upgrade(&mut preview, &empty, &empty)?;
+        assert_eq!(plan.additions[0].version, "2-1");
+        preview.trans_release()?;
+        assert!(!db.lock_exists());
+
+        db.set_sync_version("3-1")?;
+        let mut fresh = db.open()?;
+        fresh.register_syncdb("test", SigLevel::NONE)?;
+        let err = App::prepare_confirmed_upgrade(&mut fresh, &plan, &empty, &empty).unwrap_err();
+        assert!(err.to_string().contains("upgrade plan changed"), "{err}");
+        assert!(!db.lock_exists());
+        assert_eq!(fresh.localdb().pkg("app")?.version().as_str(), "1-1");
         Ok(())
     }
 
     #[test]
     fn cascade_preview_scrolls_to_the_last_package_and_defaults_to_cancel() {
         let extra = (0..60).map(|i| format!("dependent-{i:02}")).collect::<Vec<_>>();
-        let mut diag = CascadeDialog::new(vec!["library".into()], extra, &["dependent-59".into()], 0);
+        let approval = RemovalApproval {
+            targets: vec!["library".into()], mode: RemovalMode::Cascade,
+            plan: TransactionPlan::default(), hold_packages: vec!["dependent-59".into()],
+        };
+        let mut diag = CascadeDialog::new(approval, extra, 0);
         assert!(!diag.remove_selected);
         assert!(diag.rows[0].contains("library"));
         let (width, height) = CascadeDialog::viewport(80, 16);
