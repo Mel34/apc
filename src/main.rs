@@ -438,8 +438,76 @@ fn redraw_transaction_progress() {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemovalMode {
+    Safe,
+    Cascade,
+}
+
+impl RemovalMode {
+    fn flags(self) -> TransFlag {
+        match self {
+            Self::Safe => TransFlag::RECURSE | TransFlag::UNNEEDED | TransFlag::NO_SAVE,
+            // Remove reverse dependencies, keeping normal pacsave behavior.
+            Self::Cascade => TransFlag::CASCADE,
+        }
+    }
+}
+
+struct CascadeDialog {
+    rows: Vec<String>,
+    total_size: i64,
+    scroll: usize,
+    remove_selected: bool,
+}
+
+impl CascadeDialog {
+    fn new(targets: Vec<String>, dependents: Vec<String>, held: &[String], total_size: i64) -> Self {
+        let rows = targets.into_iter().map(|name| ("Selected ", name))
+            .chain(dependents.into_iter().map(|name| ("Dependent", name)))
+            .map(|(kind, name)| {
+                let warning = if held.contains(&name) { " [HoldPkg]" } else { "" };
+                format!("{kind}  {name}{warning}")
+            })
+            .collect();
+        Self { rows, total_size, scroll: 0, remove_selected: false }
+    }
+
+    // The dialog leaves space for a status line, scrolling hints and buttons.
+    fn viewport(width: u16, height: u16) -> (usize, usize) {
+        (
+            usize::from(width.saturating_sub(4).min(82).saturating_sub(2)),
+            usize::from(height.saturating_sub(2).min(24).saturating_sub(5)),
+        )
+    }
+
+    fn lines(&self, width: usize) -> Vec<String> {
+        if width == 0 { return Vec::new(); }
+        self.rows.iter().flat_map(|row| {
+            let chars: Vec<char> = row.chars().collect();
+            chars.chunks(width).map(|chunk| chunk.iter().collect()).collect::<Vec<String>>()
+        }).collect()
+    }
+
+    fn scroll_key(&mut self, key: KeyCode, width: u16, height: u16) {
+        let (width, height) = Self::viewport(width, height);
+        let end = self.lines(width).len().saturating_sub(height);
+        let offset = self.scroll.min(end);
+        self.scroll = match key {
+            KeyCode::Up => offset.saturating_sub(1),
+            KeyCode::Down => offset.saturating_add(1).min(end),
+            KeyCode::PageUp => offset.saturating_sub(height),
+            KeyCode::PageDown => offset.saturating_add(height).min(end),
+            KeyCode::Home => 0,
+            KeyCode::End => end,
+            _ => offset,
+        };
+    }
+}
+
 enum Modal {
     Confirm(ConfirmationDialog),
+    Cascade(CascadeDialog),
     Help,
     Message(String),
 }
@@ -1527,33 +1595,33 @@ impl App {
         Ok(())
     }
 
-    fn prepare_removal(&mut self, targets: &[String]) -> Result<(Vec<String>, Vec<String>, i64)> {
-        check_database_lock(&self.alpm)?;
+    fn prepare_removal(alpm: &mut Alpm, targets: &[String], mode: RemovalMode, hold_pkgs: &[String]) -> Result<(Vec<String>, Vec<String>, i64)> {
+        check_database_lock(alpm)?;
         clear_question_refusals();
-        self.alpm.trans_init(TransFlag::RECURSE | TransFlag::UNNEEDED | TransFlag::NO_SAVE)?;
+        alpm.trans_init(mode.flags())?;
         for name in targets {
-            let pkg = match self.alpm.localdb().pkg(name.as_str()) {
+            let pkg = match alpm.localdb().pkg(name.as_str()) {
                 Ok(pkg) => pkg,
                 Err(err) => {
                     let message = format!("{err:?}");
-                    let _ = self.alpm.trans_release();
+                    let _ = alpm.trans_release();
                     anyhow::bail!("Selected package '{name}' is not installed: {message}");
                 }
             };
-            if let Err(err) = self.alpm.trans_remove_pkg(pkg) {
+            if let Err(err) = alpm.trans_remove_pkg(pkg) {
                 let message = format!("{err:?}");
-                let _ = self.alpm.trans_release();
+                let _ = alpm.trans_release();
                 anyhow::bail!("Cannot queue '{name}' for removal: {message}");
             }
         }
-        let prepare_result = self.alpm.trans_prepare().map_err(|err| format!("{err:?}"));
+        let prepare_result = alpm.trans_prepare().map_err(|err| format!("{err:?}"));
         let prepare_error = match prepare_result {
             Ok(()) => take_question_refusal_details()
                 .map(|details| format!("Removal stopped: {details}")),
             Err(err) => {
                 let mut details = Vec::new();
                 for name in targets {
-                    if let Ok(pkg) = self.alpm.localdb().pkg(name.as_str()) {
+                    if let Ok(pkg) = alpm.localdb().pkg(name.as_str()) {
                         let dependents: Vec<String> = pkg
                             .required_by()
                             .iter()
@@ -1564,7 +1632,8 @@ impl App {
                         }
                     }
                 }
-                let mut message = format!("Safe removal was rejected by dependency checks: {err}");
+                let action = if mode == RemovalMode::Cascade { "Cascade removal" } else { "Safe removal" };
+                let mut message = format!("{action} was rejected by dependency checks: {err}");
                 if !details.is_empty() {
                     message.push_str(&format!("\nInstalled dependents: {}", details.join("; ")));
                 }
@@ -1572,18 +1641,18 @@ impl App {
             }
         };
         if let Some(err) = prepare_error {
-            let _ = self.alpm.trans_release();
+            let _ = alpm.trans_release();
             anyhow::bail!("{err}");
         }
-        let removals: Vec<(String, i64)> = self.alpm.trans_remove().iter()
+        let removals: Vec<(String, i64)> = alpm.trans_remove().iter()
             .map(|pkg| (pkg.name().to_string(), pkg.isize()))
             .collect();
         let removal_names: HashSet<String> = removals.iter().map(|(name, _)| name.clone()).collect();
         if let Some(missing) = targets.iter().find(|name| !removal_names.contains(*name)) {
-            let dependents: Vec<String> = self.alpm.localdb().pkg(missing.as_str())
+            let dependents: Vec<String> = alpm.localdb().pkg(missing.as_str())
                 .map(|pkg| pkg.required_by().iter().map(|dependent| dependent.to_string()).collect())
                 .unwrap_or_default();
-            let _ = self.alpm.trans_release();
+            let _ = alpm.trans_release();
             if dependents.is_empty() {
                 anyhow::bail!("libalpm did not include selected package '{missing}' in the prepared removal transaction");
             }
@@ -1600,14 +1669,20 @@ impl App {
         let total_size = removals.iter().map(|(_, size)| *size).sum();
         let hold_packages: Vec<String> = removals.iter()
             .map(|(name, _)| name.clone())
-            .filter(|name| is_hold_package(name, &self.hold_pkgs))
+            .filter(|name| is_hold_package(name, hold_pkgs))
             .collect();
         Ok((additional, hold_packages, total_size))
     }
 
-    fn open_removal_confirmation(&mut self, targets: Vec<String>) {
+    fn open_removal_confirmation(&mut self, mut targets: Vec<String>, mode: RemovalMode) {
         if targets.is_empty() { return; }
-        match self.prepare_removal(&targets) {
+        if mode == RemovalMode::Cascade { targets.sort(); }
+        match Self::prepare_removal(&mut self.alpm, &targets, mode, &self.hold_pkgs) {
+            Ok((additional_removals, hold_packages, total_size)) if mode == RemovalMode::Cascade => {
+                self.modal = Some(Modal::Cascade(CascadeDialog::new(
+                    targets, additional_removals, &hold_packages, total_size,
+                )));
+            }
             Ok((additional_removals, hold_packages, total_size)) => {
                 self.modal = Some(Modal::Confirm(ConfirmationDialog {
                     title: "Remove packages (-Rns)".to_string(),
@@ -2100,7 +2175,7 @@ impl App {
             terminal,
             "Removing Packages",
             "Prepared removal transaction",
-            "Committing the reviewed -Rns package set...",
+            "Committing the reviewed removal list...",
             50,
         ) {
             let _ = self.alpm.trans_release();
@@ -2842,6 +2917,7 @@ fn draw_bottom_bar(f: &mut Frame, area: Rect, active: ActivePane, app: &App) {
                     ("F6", "UpdSys"),
                     ("F7", "Scope"),
                     ("F8", "Delete"),
+                    ("S-F8", "Cascade"),
                     ("F9", "SyncDB"),
                     ("F10", "Quit"),
                 ]
@@ -2902,6 +2978,50 @@ fn draw_dialog_box(f: &mut Frame, width: u16, height: u16) -> Rect {
     let dialog_rect = Rect { x, y, width: w, height: h };
     f.render_widget(Clear, dialog_rect);
     dialog_rect
+}
+
+fn draw_cascade_dialog(f: &mut Frame, diag: &CascadeDialog) {
+    let screen = f.area();
+    let (width, height) = CascadeDialog::viewport(screen.width, screen.height);
+    let rect = draw_dialog_box(f, 82, 24);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(NC_WHITE))
+        .style(Style::default().bg(NC_GRAY).fg(NC_BLACK))
+        .title(Span::styled(" Cascade remove (-Rc) ", Style::default().fg(NC_WHITE).bg(NC_DARK_GRAY)));
+    let inner = block.inner(rect);
+    if width < 28 || height == 0 {
+        f.render_widget(Paragraph::new("Enlarge terminal or press Esc").wrap(Wrap { trim: true }).block(block), rect);
+        return;
+    }
+    f.render_widget(block, rect);
+
+    let lines = diag.lines(width);
+    let start = diag.scroll.min(lines.len().saturating_sub(height));
+    let end = (start + height).min(lines.len());
+    let mut visible: Vec<Line> = lines[start..end].iter().cloned().map(Line::from).collect();
+    visible.resize_with(height, || Line::from(""));
+    let count = diag.rows.len();
+    let size_mib = diag.total_size as f64 / (1024.0 * 1024.0);
+    visible.insert(0, Line::from(Span::styled(
+        format!("{count} package(s) to remove, {size_mib:.2} MiB"),
+        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+    )));
+    visible.push(Line::from(format!("Lines {}–{} / {} · ↑↓ PgUp/PgDn", start + 1, end, lines.len())));
+    let button = |label, selected| {
+        Span::styled(label, if selected {
+            Style::default().bg(NC_CYAN).fg(NC_BLACK).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(NC_BLACK)
+        })
+    };
+    visible.push(Line::from(vec![
+        button(" Remove all ", diag.remove_selected),
+        Span::raw("   "),
+        button(" Cancel ", !diag.remove_selected),
+    ]));
+    f.render_widget(Paragraph::new(visible), inner);
 }
 
 fn draw_confirmation_dialog(f: &mut Frame, diag: &ConfirmationDialog) {
@@ -3083,7 +3203,7 @@ fn draw_progress_dialog(f: &mut Frame, prog: &ProgressState, state: &PackageProg
 }
 
 fn draw_help_dialog(f: &mut Frame) {
-    let dialog_rect = draw_dialog_box(f, 74, 22);
+    let dialog_rect = draw_dialog_box(f, 74, 24);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -3113,6 +3233,7 @@ fn draw_help_dialog(f: &mut Frame) {
         ("F6", "Update system (ALPM equivalent of pacman -Syu)"),
         ("F7", "Toggle installed scope (Explicit ⇄ All installed)"),
         ("F8", "Remove packages safely (-Rns)"),
+        ("Shift+F8", "Cascade remove with full preview (-Rc)"),
         ("F9", "Synchronize databases (pure libalpm)"),
         ("F10", "Quit Arch Package Commander"),
     ];
@@ -3343,6 +3464,7 @@ fn draw_ui(f: &mut Frame, app: &App) {
     if let Some(ref modal) = app.modal {
         match modal {
             Modal::Confirm(diag) => draw_confirmation_dialog(f, diag),
+            Modal::Cascade(diag) => draw_cascade_dialog(f, diag),
             Modal::Help => draw_help_dialog(f),
             Modal::Message(msg) => draw_message_dialog(f, msg),
         }
@@ -3440,6 +3562,29 @@ fn main() -> Result<()> {
             // Modal Input Handling
             if let Some(mut modal) = app.modal.take() {
                 match modal {
+                    Modal::Cascade(ref mut diag) => {
+                        let size = terminal.size()?;
+                        let (cols, rows) = CascadeDialog::viewport(size.width, size.height);
+                        match key.code {
+                            KeyCode::Esc => { let _ = app.alpm.trans_release(); }
+                            KeyCode::Enter if !diag.remove_selected => {
+                                let _ = app.alpm.trans_release();
+                            }
+                            KeyCode::Enter if cols >= 28 && rows > 0 => {
+                                if let Err(e) = app.alpm_remove(&mut terminal) {
+                                    app.modal = Some(Modal::Message(format!("Error: {e}")));
+                                }
+                            }
+                            KeyCode::Left | KeyCode::Right | KeyCode::Tab | KeyCode::BackTab => {
+                                if cols >= 28 && rows > 0 { diag.remove_selected = !diag.remove_selected; }
+                                app.modal = Some(modal);
+                            }
+                            _ => {
+                                diag.scroll_key(key.code, size.width, size.height);
+                                app.modal = Some(modal);
+                            }
+                        }
+                    }
                     Modal::Confirm(ref mut diag) => match key.code {
                         KeyCode::Left | KeyCode::BackTab => {
                             let len = diag.button_labels.len();
@@ -3664,7 +3809,7 @@ fn main() -> Result<()> {
                         };
 
                         if !targets.is_empty() {
-                            app.open_removal_confirmation(targets);
+                            app.open_removal_confirmation(targets, RemovalMode::Safe);
                         }
                     } else {
                         let targets: Vec<String> = if !app.right.tagged.is_empty() {
@@ -3731,8 +3876,14 @@ fn main() -> Result<()> {
                         app.left.toggle_installed_scope();
                     }
                 }
-                KeyCode::F(8) => {
+                KeyCode::F(8) | KeyCode::F(20) => {
                     if app.active_pane == ActivePane::Left {
+                        // Some terminals expose Shift+F8 as F20.
+                        let mode = if key.code == KeyCode::F(20) || key.modifiers.contains(KeyModifiers::SHIFT) {
+                            RemovalMode::Cascade
+                        } else {
+                            RemovalMode::Safe
+                        };
                         let targets: Vec<String> = if !app.left.tagged.is_empty() {
                             app.left.tagged.iter().cloned().collect()
                         } else if let Some(pkg) = app.left.current_pkg() {
@@ -3742,7 +3893,7 @@ fn main() -> Result<()> {
                         };
 
                         if !targets.is_empty() {
-                            app.open_removal_confirmation(targets);
+                            app.open_removal_confirmation(targets, mode);
                         }
                     }
                 }
@@ -3775,6 +3926,79 @@ mod tests {
     use super::*;
     fn summary(name: &str) -> PkgSummary {
         PkgSummary { name: name.to_string(), version: "1-1".to_string(), desc: String::new(), size: 1 }
+    }
+
+    #[test]
+    fn cascade_preview_uses_libalpm_plan_including_transitive_dependents() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("apc-cascade-test-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let db = root.join("db");
+        let local = db.join("local");
+        fs::create_dir_all(&local)?;
+        fs::write(local.join("ALPM_DB_VERSION"), "9\n")?;
+        for (name, depends) in [
+            ("library", ""), ("app", "library"), ("plugin", "app"), ("unrelated", ""),
+        ] {
+            let entry = local.join(format!("{name}-1-1"));
+            fs::create_dir(&entry)?;
+            let deps = if depends.is_empty() { String::new() } else { format!("%DEPENDS%\n{depends}\n\n") };
+            fs::write(entry.join("desc"), format!(
+                "%NAME%\n{name}\n\n%VERSION%\n1-1\n\n%SIZE%\n1024\n\n%REASON%\n0\n\n{deps}"
+            ))?;
+            fs::write(entry.join("files"), "%FILES%\n\n")?;
+        }
+
+        let mut alpm = Alpm::new(root.to_str().unwrap(), db.to_str().unwrap())?;
+        let targets = vec!["library".to_string()];
+        let hold = vec!["plugin".to_string()];
+        assert!(App::prepare_removal(&mut alpm, &targets, RemovalMode::Safe, &hold).is_err());
+        let (additional, held, bytes) = App::prepare_removal(&mut alpm, &targets, RemovalMode::Cascade, &hold)?;
+        assert_eq!(additional, ["app", "plugin"]);
+        assert_eq!(held, ["plugin"]);
+        assert_eq!(bytes, 3072);
+        // Cancel: release the prepared plan without committing any removal.
+        alpm.trans_release()?;
+        for name in ["library", "app", "plugin", "unrelated"] {
+            assert!(alpm.localdb().pkg(name).is_ok(), "{name} missing after cancel");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cascade_preview_scrolls_to_the_last_package_and_defaults_to_cancel() {
+        let extra = (0..60).map(|i| format!("dependent-{i:02}")).collect::<Vec<_>>();
+        let mut diag = CascadeDialog::new(vec!["library".into()], extra, &["dependent-59".into()], 0);
+        assert!(!diag.remove_selected);
+        assert!(diag.rows[0].contains("library"));
+        let (width, height) = CascadeDialog::viewport(80, 16);
+        let lines = diag.lines(width);
+        assert_eq!(lines.len(), 61);
+        diag.scroll_key(KeyCode::End, 80, 16);
+        assert_eq!(diag.scroll, lines.len() - height);
+        assert!(lines.last().unwrap().ends_with("dependent-59 [HoldPkg]"));
+        diag.scroll_key(KeyCode::Home, 80, 16);
+        assert_eq!(diag.scroll, 0);
+
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 16)).unwrap();
+        terminal.draw(|frame| draw_cascade_dialog(frame, &diag)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let cancel = buffer.content().windows(6).find(|cells| {
+            cells.iter().map(|cell| cell.symbol()).collect::<String>() == "Cancel"
+        }).unwrap();
+        assert_eq!(cancel[0].bg, NC_CYAN);
+
+        diag.scroll_key(KeyCode::End, 80, 16);
+        terminal.draw(|frame| draw_cascade_dialog(frame, &diag)).unwrap();
+        let end_view = terminal.backend().buffer().content().iter()
+            .map(|cell| cell.symbol()).collect::<String>();
+        assert!(end_view.contains("dependent-59 [HoldPkg]"));
+        assert!(diag.lines(8).iter().all(|line| line.chars().count() <= 8));
     }
 
     fn upgrade_package(name: &str, download_size: i64) -> SystemUpgradePackageProgress {
