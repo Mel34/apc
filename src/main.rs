@@ -1,3 +1,6 @@
+mod commander_ui;
+
+use commander_ui::*;
 use alpm::{Alpm, AnyDownloadEvent, DownloadEvent, DownloadResult, Question, SigLevel, TransFlag, Usage};
 use anyhow::Result;
 use crossterm::{
@@ -11,7 +14,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap,
+        Block, BorderType, Borders, List, ListItem, Paragraph, Wrap,
     },
     Frame, Terminal,
 };
@@ -29,15 +32,6 @@ use std::{
     thread,
     time::Duration,
 };
-
-// --- Classic DOS VGA Palette ---
-const NC_BLUE: Color = Color::Rgb(0, 0, 170);       // #0000AA
-const NC_CYAN: Color = Color::Rgb(0, 170, 170);     // #00AAAA
-const NC_WHITE: Color = Color::Rgb(255, 255, 255);  // #FFFFFF
-const NC_YELLOW: Color = Color::Rgb(255, 255, 85);  // #FFFF55
-const NC_GRAY: Color = Color::Rgb(170, 170, 170);   // #AAAAAA
-const NC_DARK_GRAY: Color = Color::Rgb(85, 85, 85); // #555555
-const NC_BLACK: Color = Color::Rgb(0, 0, 0);
 
 const IGNORE_PKG_FILE: &str = "/etc/pacman.d/IgnorePkg";
 
@@ -61,6 +55,7 @@ struct PkgSummary {
 struct UpdateItem {
     name: String,
     new_version: String,
+    installed_version: Option<String>,
     size: i64,
 }
 
@@ -71,17 +66,8 @@ struct SysUpdateInfo {
     total_download_size: i64,
 }
 
-fn update_list_window_start(cursor: usize, total_items: usize, visible_rows: usize) -> usize {
-    if visible_rows == 0 {
-        return 0;
-    }
-
-    cursor
-        .min(total_items.saturating_sub(1))
-        .saturating_add(1)
-        .saturating_sub(visible_rows)
-        .min(total_items.saturating_sub(visible_rows))
-}
+#[cfg(test)]
+use commander_ui::scroll_start as update_list_window_start;
 
 #[derive(Clone)]
 struct CachedVersionItem {
@@ -312,24 +298,9 @@ fn system_upgrade_downloads_complete(packages: &[SystemUpgradePackageProgress]) 
         .all(|p| p.download_complete && !p.download_failed)
 }
 
-fn system_upgrade_scroll_start(
-    active_index: Option<usize>,
-    total_items: usize,
-    visible_rows: usize,
-) -> usize {
-    if visible_rows == 0 || total_items <= visible_rows {
-        return 0;
-    }
-
-    let Some(active_index) = active_index else {
-        return 0;
-    };
-
-    active_index
-        .min(total_items - 1)
-        .saturating_add(1)
-        .saturating_sub(visible_rows)
-        .min(total_items - visible_rows)
+#[cfg(test)]
+fn system_upgrade_scroll_start(active_index: Option<usize>, total_items: usize, visible_rows: usize) -> usize {
+    active_index.map(|idx| commander_ui::scroll_start(idx, total_items, visible_rows)).unwrap_or(0)
 }
 
 #[derive(Clone, Default)]
@@ -2384,11 +2355,14 @@ impl App {
 
             let size = pkg.download_size();
             total_download_size += size;
-            let is_new = self.alpm.localdb().pkg(name.as_str()).is_err();
+            let installed_version = self.alpm.localdb().pkg(name.as_str()).ok()
+                .map(|installed| installed.version().as_str().to_owned());
+            let is_new = installed_version.is_none();
 
             let item = UpdateItem {
                 name: name.clone(),
                 new_version: pkg.version().as_str().to_string(),
+                installed_version,
                 size,
             };
 
@@ -2785,76 +2759,6 @@ fn draw_pane(
         }
     }
 
-    // Special System Updates Info Pane (Replaces Repository Packages)
-    if !is_left_pane || app.system_upgrade_in_progress {
-        if let Some(ref update_info) = app.updates_view {
-            let upd_block = Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Double)
-                .border_style(Style::default().fg(NC_YELLOW))
-                .style(Style::default().bg(NC_BLUE).fg(NC_WHITE))
-                .title(Span::styled(
-                    format!(" [ System Updates: {} pkg(s), {} new dep(s) ] ", update_info.updates.len(), update_info.new_deps.len()),
-                    Style::default().fg(NC_YELLOW).add_modifier(Modifier::BOLD),
-                ));
-
-            let visible_rows = area.height.saturating_sub(3) as usize;
-            let max_name_w = (area.width.saturating_sub(28) as usize).max(12);
-
-            let header = format!("   {:<name_w$} {:<14} {:>7}", "Package", "New Version", "Size", name_w = max_name_w);
-            let selected_style = Style::default()
-                .fg(NC_BLACK)
-                .bg(NC_CYAN)
-                .add_modifier(Modifier::BOLD);
-
-            let mut all_items = Vec::new();
-            for (index, dep) in update_info.new_deps.iter().enumerate() {
-                let size_mib = dep.size as f64 / (1024.0 * 1024.0);
-                let row = format!("* [NEW] {:<name_w$} {:<14} {:>7.2}M", dep.name, dep.new_version, size_mib, name_w = max_name_w.saturating_sub(6));
-                let style = if index == app.updates_cursor {
-                    selected_style
-                } else {
-                    Style::default().fg(NC_CYAN).add_modifier(Modifier::BOLD)
-                };
-                all_items.push(ListItem::new(row).style(style));
-            }
-            let update_offset = update_info.new_deps.len();
-            for (index, update) in update_info.updates.iter().enumerate() {
-                let size_mib = update.size as f64 / (1024.0 * 1024.0);
-                let row = format!("        {:<name_w$} {:<14} {:>7.2}M", update.name, update.new_version, size_mib, name_w = max_name_w.saturating_sub(6));
-                let style = if update_offset + index == app.updates_cursor {
-                    selected_style
-                } else {
-                    Style::default().fg(NC_WHITE)
-                };
-                all_items.push(ListItem::new(row).style(style));
-            }
-
-            f.render_widget(upd_block, area);
-
-            if area.height > 3 && area.width > 20 {
-                let header_rect = Rect { x: area.x + 1, y: area.y + 1, width: area.width.saturating_sub(2), height: 1 };
-                f.render_widget(Paragraph::new(header).style(Style::default().fg(NC_CYAN).bg(NC_BLUE).add_modifier(Modifier::BOLD)), header_rect);
-
-                let list_rect = Rect { x: area.x + 1, y: area.y + 2, width: area.width.saturating_sub(2), height: area.height.saturating_sub(3) };
-                let start = update_list_window_start(app.updates_cursor, all_items.len(), visible_rows);
-                let visible_items = all_items.into_iter().skip(start).take(visible_rows).collect::<Vec<_>>();
-                f.render_widget(List::new(visible_items), list_rect);
-            }
-
-            let total_items = update_info.new_deps.len() + update_info.updates.len();
-            let position = if total_items == 0 {
-                "0/0".to_string()
-            } else {
-                format!("{}/{}", app.updates_cursor.min(total_items - 1) + 1, total_items)
-            };
-            let status = format!(" {position} | Total Download: {:.2} MiB ", update_info.total_download_size as f64 / (1024.0 * 1024.0));
-            let status_rect = Rect { x: area.x + area.width.saturating_sub(status.len() as u16 + 2), y: area.y + area.height - 1, width: status.len() as u16, height: 1 };
-            f.render_widget(Paragraph::new(status).style(Style::default().fg(NC_YELLOW).bg(NC_BLUE)), status_rect);
-            return;
-        }
-    }
-
     let filtered = state.filtered();
     let total_count = filtered.len();
     let visible_rows = (area.height.saturating_sub(3)) as usize;
@@ -2983,39 +2887,13 @@ fn draw_bottom_bar(f: &mut Frame, area: Rect, active: ActivePane, app: &App) {
 
     let is_narrow = area.width < 114;
 
-    if app.updates_view.is_some() {
-        let choices = [("Proceed", 0), ("Cancel", 1)];
-        let mut spans = Vec::new();
-        for (label, index) in choices {
-            let style = if app.upgrade_selected_button == index {
-                Style::default().fg(NC_BLACK).bg(NC_CYAN).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(NC_BLACK).bg(NC_GRAY)
-            };
-            spans.push(Span::styled(format!(" {label} "), style));
-            spans.push(Span::raw(" "));
-        }
-        f.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(NC_GRAY)),
-            area,
-        );
-        return;
-    }
-
     if app.downgrade_view.is_some() {
         let keys = vec![
             ("F1", "Help"),
             ("Enter", "Downgrade"),
             ("Esc", "Cancel"),
         ];
-        let mut spans = Vec::new();
-        for (key, label) in keys {
-            spans.push(Span::styled(format!(" {} ", key), Style::default().fg(NC_BLACK).bg(NC_CYAN).add_modifier(Modifier::BOLD)));
-            spans.push(Span::styled(format!("{} ", label), Style::default().fg(NC_BLACK).bg(NC_GRAY)));
-            spans.push(Span::raw(" "));
-        }
-        let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(NC_GRAY));
-        f.render_widget(p, area);
+        draw_shortcuts(f, area, &keys, false);
         return;
     }
 
@@ -3087,39 +2965,10 @@ fn draw_bottom_bar(f: &mut Frame, area: Rect, active: ActivePane, app: &App) {
         }
     };
 
-    let mut spans = Vec::new();
-    for (key, label) in f_keys {
-        spans.push(Span::styled(format!(" {} ", key), Style::default().fg(NC_BLACK).bg(NC_CYAN).add_modifier(Modifier::BOLD)));
-        spans.push(Span::styled(format!("{} ", label), Style::default().fg(NC_BLACK).bg(NC_GRAY)));
-        if !is_narrow {
-            spans.push(Span::raw(" "));
-        }
-    }
-
-    let p = Paragraph::new(Line::from(spans)).style(Style::default().bg(NC_GRAY));
-    f.render_widget(p, area);
+    draw_shortcuts(f, area, &f_keys, is_narrow);
 }
 
-fn draw_dialog_box(f: &mut Frame, width: u16, height: u16) -> Rect {
-    let screen = f.area();
-    let w = width.min(screen.width.saturating_sub(4));
-    let h = height.min(screen.height.saturating_sub(2));
 
-    let x = (screen.width.saturating_sub(w)) / 2;
-    let y = (screen.height.saturating_sub(h)) / 2;
-
-    let shadow_rect = Rect {
-        x: (x + 2).min(screen.width.saturating_sub(1)),
-        y: (y + 1).min(screen.height.saturating_sub(1)),
-        width: w.min(screen.width.saturating_sub(x + 2)),
-        height: h.min(screen.height.saturating_sub(y + 1)),
-    };
-    f.render_widget(Block::default().style(Style::default().bg(NC_BLACK)), shadow_rect);
-
-    let dialog_rect = Rect { x, y, width: w, height: h };
-    f.render_widget(Clear, dialog_rect);
-    dialog_rect
-}
 
 fn draw_cascade_dialog(f: &mut Frame, diag: &CascadeDialog) {
     let screen = f.area();
@@ -3281,10 +3130,7 @@ fn draw_progress_dialog(f: &mut Frame, prog: &ProgressState, state: &PackageProg
             Style::default().fg(NC_YELLOW).add_modifier(Modifier::BOLD),
         ));
 
-    let gauge_width = 38;
-    let filled = ((prog.percent as usize * gauge_width) / 100).min(gauge_width);
-    let empty = gauge_width - filled;
-    let bar_str = format!("[{}{}] {}%", "█".repeat(filled), "░".repeat(empty), prog.percent);
+    let bar_str = progress_bar(prog.percent, dialog_rect.width.saturating_sub(10).min(38) as usize);
 
     let mut text = vec![
         Line::from(""),
@@ -3405,157 +3251,25 @@ fn draw_help_dialog(f: &mut Frame) {
 }
 
 fn draw_message_dialog(f: &mut Frame, msg: &str) {
-    let screen = f.area();
-    let width = 68.min(screen.width.saturating_sub(4));
-    let height = 12.min(screen.height.saturating_sub(2));
-
-    let dialog_rect = draw_dialog_box(f, width, height);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(Color::Red))
-        .style(Style::default().bg(NC_BLUE).fg(NC_WHITE))
-        .title(Span::styled(" [ Notice ] ", Style::default().fg(NC_YELLOW)));
-
-    let text = vec![
-        Line::from(""),
-        Line::from(Span::styled(msg, Style::default().fg(NC_WHITE))),
-        Line::from(""),
-        Line::from(Span::styled("[ Press ESC/Enter to close ]", Style::default().bg(NC_CYAN).fg(NC_BLACK))),
-    ];
-
-    let p = Paragraph::new(text)
-        .block(block)
-        .alignment(Alignment::Center)
-        .wrap(Wrap { trim: false });
-
-    f.render_widget(p, dialog_rect);
+    draw_notice(f, "Notice", msg);
 }
 
 fn draw_system_upgrade_progress(f: &mut Frame, state: &PackageProgressState) {
-    let area = f.area();
-    let outer = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(Style::default().fg(NC_CYAN))
-        .style(Style::default().bg(NC_BLUE).fg(NC_WHITE))
-        .title(Span::styled(
-            " [ Arch Package Commander: System Upgrade ] ",
-            Style::default().fg(NC_YELLOW).add_modifier(Modifier::BOLD),
-        ));
-    let inner = outer.inner(area);
-    f.render_widget(outer, area);
-
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(0),
-            Constraint::Length(2),
-        ])
-        .split(inner);
-
-    let overall = state.system_upgrade_overall_percent.min(100);
-    let bar_width = sections[0].width.saturating_sub(8) as usize;
-    let filled = (overall as usize * bar_width / 100).min(bar_width);
-    let bar = format!(
-        "[{}{}] {}%",
-        "█".repeat(filled),
-        "░".repeat(bar_width.saturating_sub(filled)),
-        overall
-    );
-    let overall_text = Paragraph::new(vec![
-        Line::from(Span::styled(
-            "Overall system upgrade",
-            Style::default().fg(NC_WHITE).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            bar,
-            Style::default().fg(NC_CYAN).add_modifier(Modifier::BOLD),
-        )),
-    ]);
-    f.render_widget(overall_text, sections[0]);
-
-    let visible_rows = sections[1].height as usize;
-    let active_index = if system_upgrade_downloads_complete(&state.system_upgrade_packages) {
-        state.system_upgrade_installing_package.as_ref().and_then(|active| {
-            state
-                .system_upgrade_packages
-                .iter()
-                .position(|package| &package.name == active)
-        })
-    } else {
-        None
-    };
-    let start = system_upgrade_scroll_start(
-        active_index,
-        state.system_upgrade_packages.len(),
-        visible_rows,
-    );
-    let end = start
-        .saturating_add(visible_rows)
-        .min(state.system_upgrade_packages.len());
-
-    for (row, package) in state.system_upgrade_packages[start..end].iter().enumerate() {
-        let row_area = Rect {
-            x: sections[1].x,
-            y: sections[1].y.saturating_add(row as u16),
-            width: sections[1].width,
-            height: 1,
-        };
-        let columns = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-            .split(row_area);
-
-        let active = active_index == Some(start + row);
-        let name_style = if package.download_failed {
-            Style::default().fg(Color::Red)
-        } else if active {
-            Style::default().fg(NC_YELLOW).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(NC_WHITE)
-        };
-        f.render_widget(
-            Paragraph::new(package.name.as_str()).style(name_style),
-            columns[0],
-        );
-
-        let percent = package.percent();
-        let width = columns[1].width.saturating_sub(8) as usize;
-        let filled = (percent as usize * width / 100).min(width);
-        let bar = format!(
-            "[{}{}] {:>3}%",
-            "█".repeat(filled),
-            "░".repeat(width.saturating_sub(filled)),
-            percent
-        );
-        let bar_style = if package.download_failed {
-            Style::default().fg(Color::Red)
-        } else if package.installed {
-            Style::default().fg(NC_CYAN)
-        } else {
-            Style::default().fg(NC_WHITE)
-        };
-        f.render_widget(Paragraph::new(bar).style(bar_style), columns[1]);
-    }
-
-    let total = state.system_upgrade_packages.len();
-    let downloaded = state.system_upgrade_packages.iter()
-        .filter(|p| p.download_complete && !p.download_failed).count();
+    let active = if system_upgrade_downloads_complete(&state.system_upgrade_packages) {
+        state.system_upgrade_installing_package.as_ref().and_then(|name|
+            state.system_upgrade_packages.iter().position(|pkg| &pkg.name == name))
+    } else { None };
+    let rows: Vec<_> = state.system_upgrade_packages.iter().map(|pkg| OperationRow {
+        name: &pkg.name, percent: Some(pkg.percent()),
+        status: if pkg.download_failed { "Download failed" } else { "" },
+        failed: pkg.download_failed, complete: pkg.installed,
+    }).collect();
+    let total = rows.len();
+    let downloaded = state.system_upgrade_packages.iter().filter(|p| p.download_complete && !p.download_failed).count();
     let installed = state.system_upgrade_packages.iter().filter(|p| p.installed).count();
-    let status = Paragraph::new(vec![
-        Line::from(Span::styled(
-            &state.system_upgrade_status,
-            Style::default().fg(NC_YELLOW),
-        )),
-        Line::from(Span::styled(
-            format!("Ready: {downloaded}/{total}    Installed: {installed}/{total}"),
-            Style::default().fg(NC_WHITE),
-        )),
-    ]);
-    f.render_widget(status, sections[2]);
+    let summary = format!("Ready: {downloaded}/{total}    Installed: {installed}/{total}");
+    draw_operation_progress(f, "Arch Package Commander: System Upgrade", "Overall system upgrade",
+        Some(state.system_upgrade_overall_percent), &rows, active, &state.system_upgrade_status, &summary);
 }
 
 fn draw_ui(f: &mut Frame, app: &App) {
@@ -3565,6 +3279,23 @@ fn draw_ui(f: &mut Frame, app: &App) {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         draw_system_upgrade_progress(f, &state);
+        return;
+    }
+
+    if let Some(info) = &app.updates_view {
+        let rows: Vec<_> = info.new_deps.iter().map(|pkg| (pkg, true))
+            .chain(info.updates.iter().map(|pkg| (pkg, false)))
+            .map(|(pkg, new_dependency)| UpgradeRow {
+                name: &pkg.name, current: pkg.installed_version.as_deref(), target: &pkg.new_version,
+                download_bytes: Some(pkg.size), new_dependency,
+            }).collect();
+        let summary = format!("{} upgrades, {} new deps (+) | Download: {:.2} MiB",
+            info.updates.len(), info.new_deps.len(), info.total_download_size as f64 / 1048576.0);
+        draw_upgrade_review(f, "System Updates", &rows, app.updates_cursor,
+            &summary, "Installed", &["Proceed", "Cancel"], app.upgrade_selected_button);
+        if let Some(Modal::Message(msg)) = &app.modal {
+            draw_message_dialog(f, msg);
+        }
         return;
     }
 
