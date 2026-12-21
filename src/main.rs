@@ -1782,7 +1782,7 @@ impl App {
         reinstall: bool,
     ) -> Result<i64> {
         if self.syncdbs_synced_without_upgrade {
-            anyhow::bail!("Package databases were synchronized separately. Run a full system upgrade (F6) before installing or reinstalling packages.");
+            anyhow::bail!("Package databases were synchronized separately. Run a full system upgrade ({}) before installing or reinstalling packages.", keys::label(keys::UPGRADE));
         }
         check_database_lock(&self.alpm)?;
 
@@ -2166,7 +2166,7 @@ impl App {
         clear_question_refusals();
 
         if self.syncdbs_synced_without_upgrade {
-            anyhow::bail!("Package databases were synchronized separately. Run a full system upgrade (F6) before installing or reinstalling packages.");
+            anyhow::bail!("Package databases were synchronized separately. Run a full system upgrade ({}) before installing or reinstalling packages.", keys::label(keys::UPGRADE));
         }
 
         // Never delete package archives from configured caches during installation.
