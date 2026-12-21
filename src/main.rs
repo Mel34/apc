@@ -2889,7 +2889,7 @@ fn draw_bottom_bar(f: &mut Frame, area: Rect, active: ActivePane, app: &App) {
 
     if app.downgrade_view.is_some() {
         let keys = vec![
-            ("F1", "Help"),
+            (keys::label(keys::HELP), "Help"),
             ("Enter", "Downgrade"),
             ("Esc", "Cancel"),
         ];
@@ -2915,51 +2915,51 @@ fn draw_bottom_bar(f: &mut Frame, area: Rect, active: ActivePane, app: &App) {
         ActivePane::Left => {
             if is_narrow {
                 vec![
-                    ("F1", "Help"),
-                    ("F2", "Reinst"),
-                    ("F3", "Info"),
-                    ("F4", lock_label),
-                    ("F5", "Down"),
-                    ("F6", "Upd"),
-                    ("F7", "Scope"),
-                    ("F8", "Del"),
-                    ("F9", "Sync"),
-                    ("F10", "Quit"),
+                    (keys::label(keys::HELP), "Help"),
+                    (keys::label(keys::ACTION), "Reinst"),
+                    (keys::label(keys::VIEW), "Info"),
+                    (keys::label(keys::LOCK), lock_label),
+                    (keys::label(keys::UPGRADE), "Upd"),
+                    (keys::label(keys::REFRESH), "Sync"),
+                    (keys::label(keys::MAINTENANCE), "Scope"),
+                    (keys::label(keys::REMOVE_OR_ABORT), "Del"),
+                    (keys::label(keys::SPECIAL), "Down"),
+                    (keys::label(keys::QUIT), "Quit"),
                 ]
             } else {
                 vec![
-                    ("F1", "Help"),
-                    ("F2", "Reinstall"),
-                    ("F3", "Info"),
-                    ("F4", lock_label),
-                    ("F5", "Downgrade"),
-                    ("F6", "UpdSys"),
-                    ("F7", "Scope"),
-                    ("F8", "Delete"),
+                    (keys::label(keys::HELP), "Help"),
+                    (keys::label(keys::ACTION), "Reinstall"),
+                    (keys::label(keys::VIEW), "Info"),
+                    (keys::label(keys::LOCK), lock_label),
+                    (keys::label(keys::UPGRADE), "UpdSys"),
+                    (keys::label(keys::REFRESH), "SyncDB"),
+                    (keys::label(keys::MAINTENANCE), "Scope"),
+                    (keys::label(keys::REMOVE_OR_ABORT), "Delete"),
                     ("S-F8", "Cascade"),
-                    ("F9", "SyncDB"),
-                    ("F10", "Quit"),
+                    (keys::label(keys::SPECIAL), "Downgrade"),
+                    (keys::label(keys::QUIT), "Quit"),
                 ]
             }
         }
         ActivePane::Right => {
             if is_narrow {
                 vec![
-                    ("F1", "Help"),
-                    ("F3", "Info"),
-                    ("F5", "Inst"),
-                    ("F6", "UpdSys"),
-                    ("F9", "Sync"),
-                    ("F10", "Quit"),
+                    (keys::label(keys::HELP), "Help"),
+                    (keys::label(keys::ACTION), "Inst"),
+                    (keys::label(keys::VIEW), "Info"),
+                    (keys::label(keys::UPGRADE), "UpdSys"),
+                    (keys::label(keys::REFRESH), "Sync"),
+                    (keys::label(keys::QUIT), "Quit"),
                 ]
             } else {
                 vec![
-                    ("F1", "Help"),
-                    ("F3", "Info"),
-                    ("F5", "Install"),
-                    ("F6", "UpdSys"),
-                    ("F9", "SyncDB"),
-                    ("F10", "Quit"),
+                    (keys::label(keys::HELP), "Help"),
+                    (keys::label(keys::ACTION), "Install"),
+                    (keys::label(keys::VIEW), "Info"),
+                    (keys::label(keys::UPGRADE), "UpdSys"),
+                    (keys::label(keys::REFRESH), "SyncDB"),
+                    (keys::label(keys::QUIT), "Quit"),
                 ]
             }
         }
@@ -3212,17 +3212,17 @@ fn draw_help_dialog(f: &mut Frame) {
         ("Up / Down", "Move cursor up / down"),
         ("PgUp / PgDn", "Move cursor page up / down"),
         ("Home / End", "Jump to start / end of list"),
-        ("F1", "Show this Help table"),
-        ("F2", "Reinstall selected package(s)"),
-        ("F3", "Quick View package info in opposite pane"),
-        ("F4", "Lock / Unlock APC-managed package versions; pacman.conf exclusions are untouched"),
-        ("F5", "Downgrade from cache (Left) / Install (Right)"),
-        ("F6", "Update system (ALPM equivalent of pacman -Syu)"),
-        ("F7", "Toggle installed scope (Explicit ⇄ All installed)"),
-        ("F8", "Remove packages safely (-Rns)"),
+        (keys::label(keys::HELP), "Show this Help table"),
+        (keys::label(keys::ACTION), "Reinstall (Left) / Install (Right)"),
+        (keys::label(keys::VIEW), "Quick View package info in opposite pane"),
+        (keys::label(keys::LOCK), "Lock / Unlock APC-managed package versions; pacman.conf exclusions are untouched"),
+        (keys::label(keys::UPGRADE), "Review system upgrade (ALPM equivalent of pacman -Syu)"),
+        (keys::label(keys::REFRESH), "Synchronize databases (pure libalpm)"),
+        (keys::label(keys::MAINTENANCE), "Toggle installed scope (Explicit ⇄ All installed)"),
+        (keys::label(keys::REMOVE_OR_ABORT), "Remove packages safely (-Rns)"),
         ("Shift+F8", "Cascade remove with full preview (-Rc)"),
-        ("F9", "Synchronize databases (pure libalpm)"),
-        ("F10", "Quit Arch Package Commander"),
+        (keys::label(keys::SPECIAL), "Downgrade from cache (Left)"),
+        (keys::label(keys::QUIT), "Quit Arch Package Commander"),
     ];
 
     let mut lines = vec![Line::from("")];
@@ -3686,10 +3686,10 @@ fn main() -> Result<()> {
                         app.open_install_confirmation(targets, false);
                     }
                 }
-                KeyCode::F(1) => {
+                KeyCode::F(keys::HELP) => {
                     app.modal = Some(Modal::Help);
                 }
-                KeyCode::F(2) => {
+                KeyCode::F(keys::ACTION) => {
                     if app.active_pane == ActivePane::Left {
                         let targets: Vec<String> = if !app.left.tagged.is_empty() {
                             app.left.tagged.iter().cloned().collect()
@@ -3700,24 +3700,7 @@ fn main() -> Result<()> {
                         };
 
                         app.open_install_confirmation(targets, true);
-                    }
-                }
-                KeyCode::F(3) => {
-                    app.info_mode = !app.info_mode;
-                }
-                KeyCode::F(4) => {
-                    if app.active_pane == ActivePane::Left {
-                        if let Err(e) = app.toggle_lock_current() {
-                            app.modal = Some(Modal::Message(format!("Lock Error: {e}")));
-                        }
-                    }
-                }
-                KeyCode::F(5) => {
-                    if app.active_pane == ActivePane::Left {
-                        // Left Pane: Open Downgrade Browser in Right Pane
-                        app.open_downgrade_view();
-                    } else if app.active_pane == ActivePane::Right {
-                        // Right Pane: Install
+                    } else {
                         let targets: Vec<String> = if !app.right.tagged.is_empty() {
                             app.right.tagged.iter().cloned().collect()
                         } else if let Some(pkg) = app.right.current_pkg() {
@@ -3729,17 +3712,32 @@ fn main() -> Result<()> {
                         app.open_install_confirmation(targets, false);
                     }
                 }
-                KeyCode::F(6) => {
+                KeyCode::F(keys::VIEW) => {
+                    app.info_mode = !app.info_mode;
+                }
+                KeyCode::F(keys::LOCK) => {
+                    if app.active_pane == ActivePane::Left {
+                        if let Err(e) = app.toggle_lock_current() {
+                            app.modal = Some(Modal::Message(format!("Lock Error: {e}")));
+                        }
+                    }
+                }
+                KeyCode::F(keys::UPGRADE) => {
                     if let Err(e) = app.alpm_check_system_upgrade(&mut terminal) {
                         app.modal = Some(Modal::Message(format!("Update Check Failed: {e}")));
                     }
                 }
-                KeyCode::F(7) => {
+                KeyCode::F(keys::REFRESH) => {
+                    if let Err(e) = app.alpm_syncdb(&mut terminal) {
+                        app.modal = Some(Modal::Message(format!("Sync Error: {e}")));
+                    }
+                }
+                KeyCode::F(keys::MAINTENANCE) => {
                     if app.active_pane == ActivePane::Left {
                         app.left.toggle_installed_scope();
                     }
                 }
-                KeyCode::F(8) | KeyCode::F(20) => {
+                KeyCode::F(keys::REMOVE_OR_ABORT) | KeyCode::F(20) => {
                     if app.active_pane == ActivePane::Left {
                         // Some terminals expose Shift+F8 as F20.
                         let mode = if key.code == KeyCode::F(20) || key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -3760,12 +3758,12 @@ fn main() -> Result<()> {
                         }
                     }
                 }
-                KeyCode::F(9) => {
-                    if let Err(e) = app.alpm_syncdb(&mut terminal) {
-                        app.modal = Some(Modal::Message(format!("Sync Error: {e}")));
+                KeyCode::F(keys::SPECIAL) => {
+                    if app.active_pane == ActivePane::Left {
+                        app.open_downgrade_view();
                     }
                 }
-                KeyCode::F(10) => {
+                KeyCode::F(keys::QUIT) => {
                     app.should_quit = true;
                 }
                 KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && (c.is_alphanumeric() || matches!(c, '-' | '_' | '+' | '.' | '@' | ':')) => {

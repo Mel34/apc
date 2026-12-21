@@ -19,6 +19,35 @@ pub const NC_GRAY: Color = Color::Rgb(170, 170, 170);
 pub const NC_DARK_GRAY: Color = Color::Rgb(85, 85, 85);
 pub const NC_BLACK: Color = Color::Rgb(0, 0, 0);
 
+/// One function-key convention for the Commander family. Apps leave unsupported actions unused.
+pub mod keys {
+    pub const HELP: u8 = 1;
+    pub const ACTION: u8 = 2;
+    pub const VIEW: u8 = 3;
+    pub const LOCK: u8 = 4;
+    pub const UPGRADE: u8 = 5;
+    pub const REFRESH: u8 = 6;
+    pub const MAINTENANCE: u8 = 7;
+    pub const REMOVE_OR_ABORT: u8 = 8;
+    pub const SPECIAL: u8 = 9;
+    pub const QUIT: u8 = 10;
+    pub const fn label(key: u8) -> &'static str {
+        match key {
+            1 => "F1",
+            2 => "F2",
+            3 => "F3",
+            4 => "F4",
+            5 => "F5",
+            6 => "F6",
+            7 => "F7",
+            8 => "F8",
+            9 => "F9",
+            10 => "F10",
+            _ => "",
+        }
+    }
+}
+
 pub fn draw_shortcuts(f: &mut Frame, area: Rect, keys: &[(&str, &str)], compact: bool) {
     let mut spans = Vec::new();
     for (key, label) in keys {
@@ -406,6 +435,26 @@ pub fn draw_operation_progress(
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn shared_function_keys_have_one_label_each() {
+        let map = [
+            keys::HELP,
+            keys::ACTION,
+            keys::VIEW,
+            keys::LOCK,
+            keys::UPGRADE,
+            keys::REFRESH,
+            keys::MAINTENANCE,
+            keys::REMOVE_OR_ABORT,
+            keys::SPECIAL,
+            keys::QUIT,
+        ];
+        for (index, key) in map.into_iter().enumerate() {
+            assert_eq!(key as usize, index + 1);
+            assert_eq!(keys::label(key), format!("F{}", index + 1));
+        }
+    }
 
     #[test]
     fn dialog_bounds_and_origin() {
