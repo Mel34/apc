@@ -438,7 +438,9 @@ enum RemovalMode {
 impl RemovalMode {
     fn flags(self) -> TransFlag {
         match self {
-            Self::Safe => TransFlag::RECURSE | TransFlag::UNNEEDED | TransFlag::NO_SAVE,
+            // -Rns: reject the whole transaction if any retained package would break.
+            // UNNEEDED (-u) silently drops targets, obscuring the actual blocker.
+            Self::Safe => TransFlag::RECURSE | TransFlag::NO_SAVE,
             // Remove reverse dependencies, keeping normal pacsave behavior.
             Self::Cascade => TransFlag::CASCADE,
         }
@@ -1670,28 +1672,28 @@ impl App {
                 anyhow::bail!("Cannot queue '{name}' for removal: {message}");
             }
         }
-        let prepare_result = alpm.trans_prepare().map_err(|err| format!("{err:?}"));
-        let prepare_error = match prepare_result {
+        let prepare_error = match alpm.trans_prepare() {
             Ok(()) => take_question_refusal_details()
                 .map(|details| format!("Removal stopped: {details}")),
             Err(err) => {
-                let mut details = Vec::new();
-                for name in targets {
-                    if let Ok(pkg) = alpm.localdb().pkg(name.as_str()) {
-                        let dependents: Vec<String> = pkg
-                            .required_by()
-                            .iter()
-                            .map(|dependent| dependent.to_string())
-                            .collect();
-                        if !dependents.is_empty() {
-                            details.push(format!("{name} is required by {}", dependents.join(", ")));
-                        }
-                    }
-                }
                 let action = if mode == RemovalMode::Cascade { "Cascade removal" } else { "Safe removal" };
-                let mut message = format!("{action} was rejected by dependency checks: {err}");
-                if !details.is_empty() {
-                    message.push_str(&format!("\nInstalled dependents: {}", details.join("; ")));
+                let mut message = format!("{action} was rejected: {err}");
+                // libalpm evaluates the final transaction, including every selected target,
+                // recursive dependency and alternate provider. Use its actual failure data.
+                if let Some(alpm::PrepareData::UnsatisfiedDeps(deps)) = err.data() {
+                    let mut blockers: Vec<String> = deps.iter().map(|missing| {
+                        let target = missing.target();
+                        let dependency = missing.depend();
+                        match missing.causing_pkg() {
+                            Some(cause) => format!("{target} requires {dependency} (would lose {cause})"),
+                            None => format!("{target} requires {dependency}"),
+                        }
+                    }).collect();
+                    blockers.sort();
+                    blockers.dedup();
+                    if !blockers.is_empty() {
+                        message.push_str(&format!("\nRemaining packages: {}", blockers.join("; ")));
+                    }
                 }
                 Some(with_question_refusals(message))
             }
@@ -1705,17 +1707,8 @@ impl App {
             .collect();
         let removal_names: HashSet<String> = removals.iter().map(|(name, _)| name.clone()).collect();
         if let Some(missing) = targets.iter().find(|name| !removal_names.contains(*name)) {
-            let dependents: Vec<String> = alpm.localdb().pkg(missing.as_str())
-                .map(|pkg| pkg.required_by().iter().map(|dependent| dependent.to_string()).collect())
-                .unwrap_or_default();
             let _ = alpm.trans_release();
-            if dependents.is_empty() {
-                anyhow::bail!("libalpm did not include selected package '{missing}' in the prepared removal transaction");
-            }
-            anyhow::bail!(
-                "libalpm did not include selected package '{missing}' in the prepared removal transaction; installed dependents: {}",
-                dependents.join(", ")
-            );
+            anyhow::bail!("libalpm did not include selected package '{missing}' in the prepared removal transaction");
         }
         let mut additional: Vec<String> = removals.iter()
             .map(|(name, _)| name.clone())
@@ -3887,6 +3880,92 @@ mod tests {
         assert!(!db.lock_exists());
         for name in ["library", "app", "plugin", "unrelated", "new-dependent"] {
             assert!(fresh.localdb().pkg(name).is_ok(), "{name} missing after rejection");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn safe_removal_matches_rns_flags() {
+        assert_eq!(RemovalMode::Safe.flags(), TransFlag::RECURSE | TransFlag::NO_SAVE);
+        assert_eq!(RemovalMode::Cascade.flags(), TransFlag::CASCADE);
+    }
+
+    #[test]
+    fn safe_removal_drops_only_unused_implicit_dependencies() -> Result<()> {
+        let db = TestDatabase::new("orphan-dependencies")?;
+        for (name, depends, implicit) in [
+            ("private-lib", "", true),
+            ("shared-lib", "", true),
+            ("explicit-lib", "", false),
+            ("app", "private-lib\nshared-lib\nexplicit-lib", false),
+            ("retained-app", "shared-lib", false),
+        ] {
+            db.install_fixture(name, "1-1", depends)?;
+            if implicit {
+                let path = db.db.join("local").join(format!("{name}-1-1/desc"));
+                let contents = fs::read_to_string(&path)?.replace("%REASON%\n0", "%REASON%\n1");
+                fs::write(path, contents)?;
+            }
+        }
+        let mut alpm = db.open()?;
+        let targets = vec!["app".to_string()];
+        let preview = App::preview_removal(&mut alpm, &targets, RemovalMode::Safe, &[])?;
+        let names: Vec<_> = preview.plan.removals.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["app", "private-lib"]);
+        assert_eq!(preview.additional, ["private-lib"]);
+        assert!(!db.lock_exists());
+        for name in ["app", "private-lib", "shared-lib", "explicit-lib", "retained-app"] {
+            assert!(alpm.localdb().pkg(name).is_ok(), "preview must not remove {name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn safe_removal_accepts_selected_dependents_in_either_order() -> Result<()> {
+        let db = TestDatabase::new("selected-dependents")?;
+        for (name, depends) in [
+            ("library", ""), ("shell", "library"), ("settings", "shell"),
+            ("file-manager", "library"), ("login-manager", "shell"), ("unrelated", ""),
+        ] {
+            db.install_fixture(name, "1-1", depends)?;
+        }
+        let mut alpm = db.open()?;
+        let expected = ["file-manager", "library", "login-manager", "settings", "shell"];
+        for order in [
+            ["library", "shell", "settings", "file-manager", "login-manager"],
+            ["login-manager", "file-manager", "settings", "shell", "library"],
+        ] {
+            let targets: Vec<_> = order.into_iter().map(str::to_string).collect();
+            let preview = App::preview_removal(&mut alpm, &targets, RemovalMode::Safe, &[])?;
+            let names: Vec<_> = preview.plan.removals.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, expected);
+            assert!(preview.additional.is_empty());
+            assert!(!db.lock_exists());
+            assert!(alpm.localdb().pkg("unrelated").is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn safe_removal_reports_only_external_dependents() -> Result<()> {
+        let db = TestDatabase::new("external-dependent")?;
+        for (name, depends) in [
+            ("library", ""), ("shell", "library"), ("settings", "shell"),
+            ("unrelated", ""),
+        ] {
+            db.install_fixture(name, "1-1", depends)?;
+        }
+        let mut alpm = db.open()?;
+        let targets = vec!["library".to_string(), "shell".to_string()];
+        let error = App::preview_removal(&mut alpm, &targets, RemovalMode::Safe, &[])
+            .err().expect("unselected settings must block the transaction").to_string();
+        eprintln!("diagnostic: {error}");
+        assert!(error.contains("settings requires shell"), "{error}");
+        assert!(!error.contains("shell requires library"), "{error}");
+        assert!(!error.contains("library is required by shell"), "{error}");
+        assert!(!db.lock_exists());
+        for name in ["library", "shell", "settings", "unrelated"] {
+            assert!(alpm.localdb().pkg(name).is_ok());
         }
         Ok(())
     }
